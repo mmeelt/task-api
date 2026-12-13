@@ -1,0 +1,65 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: task-api
+
+jobs:
+  # 1) Lint + unit tests
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint (flake8)
+        run: flake8 app tests
+      - name: Unit tests + coverage
+        run: pytest --cov=app --cov-report=term --cov-report=xml --junitxml=test-results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            coverage.xml
+            test-results.xml
+
+  # 2) SAST: static analysis of code + dependencies
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install bandit==1.8.0 pip-audit==2.7.3 semgrep
+      - name: Bandit (Python SAST) - full report
+        run: bandit -r app -f html -o bandit-report.html --exit-zero
+      - name: Bandit - fail on medium/high findings
+        run: bandit -r app -ll
+      - name: Semgrep (multi-rule SAST, report only)
+        continue-on-error: true
+        run: semgrep scan --config p/python --config p/flask --json -o semgrep-report.json app
+      - name: pip-audit (vulnerable dependencies)
+        run: pip-audit -r requirements.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sast-reports
+          path: |
+            bandit-report.html
+            semgrep-report.json
+
+  # 3) Build image, scan it with Trivy, push to Docker Hub (main only)
