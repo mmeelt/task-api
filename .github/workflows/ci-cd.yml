@@ -63,3 +63,79 @@ jobs:
             semgrep-report.json
 
   # 3) Build image, scan it with Trivy, push to Docker Hub (main only)
+  build:
+    needs: [test, sast]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (local)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:ci
+      - name: Trivy image scan (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"   # set to "1" to block the pipeline on image CVEs
+      - name: Login to Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+  # 4) Deploy to a Kubernetes (kind) cluster, smoke test, then DAST on the deployed API
+  deploy-and-dast:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: devops
+      - name: Build and load image into kind
+        run: |
+          docker build -t ${{ env.IMAGE_NAME }}:ci .
+          kind load docker-image ${{ env.IMAGE_NAME }}:ci --name devops
+      - name: Deploy manifests
+        run: |
+          kubectl apply -f k8s/
+          kubectl -n task-api set image deployment/task-api task-api=${{ env.IMAGE_NAME }}:ci
+          kubectl -n task-api rollout status deployment/task-api --timeout=180s
+          kubectl -n task-api get pods,svc
+      - name: Port-forward and smoke test
+        run: |
+          kubectl -n task-api port-forward svc/task-api 8000:80 > /tmp/pf.log 2>&1 &
+          sleep 5
+          curl -fsS http://localhost:8000/health
+          curl -fsS -X POST http://localhost:8000/tasks -H 'Content-Type: application/json' -d '{"title":"ci smoke"}'
+          curl -fsS http://localhost:8000/metrics | grep http_requests_total
+      - name: DAST - OWASP ZAP API scan
+        run: |
+          mkdir -p zap && cp docs/openapi.yaml zap/ && chmod -R 777 zap
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py -t /zap/wrk/openapi.yaml -f openapi \
+            -r zap-report.html -J zap-report.json -I
+      - name: Show app logs (evidence of structured logging)
+        if: always()
+        run: kubectl -n task-api logs deployment/task-api --tail=20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dast-reports
+          path: zap/zap-report.*
