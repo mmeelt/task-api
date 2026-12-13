@@ -138,4 +138,3 @@ jobs:
         if: always()
         with:
           name: dast-reports
-          path: zap/zap-report.*
